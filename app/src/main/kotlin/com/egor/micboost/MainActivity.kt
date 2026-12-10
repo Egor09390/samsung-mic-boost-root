@@ -1,79 +1,73 @@
 package com.egor.micboost
 
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Restore
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.egor.micboost.core.AlsaBridge
+import com.egor.micboost.core.MicBoostCoordinator
+import com.egor.micboost.core.MicTester
+import com.egor.micboost.core.VoiceInputHelper
+import com.egor.micboost.model.AppEntry
+import com.egor.micboost.model.CuratedPackages
+import com.egor.micboost.model.EngineMode
+import com.egor.micboost.service.MicBoostService
+import com.egor.micboost.ui.MicBoostTheme
+import com.egor.micboost.ui.MicScreen
+import com.egor.micboost.ui.SettingsScreen
+import com.egor.micboost.ui.WhitelistSheet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.roundToInt
+
+private enum class MainTab(val title: String) {
+    MIC("Микрофон"),
+    SETTINGS("Настройки"),
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        MicBoostCoordinator.init(applicationContext)
         enableEdgeToEdge()
         setContent {
-            val dark = isSystemInDarkTheme()
-            val colors = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (dark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
-            } else {
-                if (dark) darkColorScheme() else lightColorScheme()
-            }
-            MaterialTheme(colorScheme = colors) {
-                MicBoostScreen()
+            MicBoostTheme {
+                MicBoostRootApp()
             }
         }
     }
@@ -81,225 +75,241 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MicBoostScreen() {
+private fun MicBoostRootApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var boostDb by remember { mutableIntStateOf(MicBoostManager.loadBoostDb(context)) }
-    var autoBoot by remember { mutableStateOf(MicBoostManager.loadAutoBoot(context)) }
-    var includeGeneral by remember { mutableStateOf(MicBoostManager.loadIncludeGeneral(context)) }
+    val settings by MicBoostCoordinator.settings.collectAsStateWithLifecycle()
+    val runtime by MicBoostCoordinator.runtime.collectAsStateWithLifecycle()
+    val probe by MicBoostCoordinator.probe.collectAsStateWithLifecycle()
 
-    var scanState by remember { mutableStateOf<DeviceScanState?>(null) }
+    val micTester = remember { MicTester() }
+    val micMetrics by micTester.metrics.collectAsStateWithLifecycle()
+    DisposableEffect(Unit) {
+        onDispose { micTester.stop() }
+    }
+
+    var selectedTab by rememberSaveable { mutableStateOf(MainTab.MIC) }
     var busy by remember { mutableStateOf(false) }
-    var logText by remember { mutableStateOf("Проверка root-доступа и конфигов микшера...") }
+    var showWhitelist by remember { mutableStateOf(false) }
+    var appCatalog by remember { mutableStateOf<List<AppEntry>>(emptyList()) }
+    var voiceEnv by remember { mutableStateOf(VoiceInputHelper.inspect(context)) }
 
-    fun refresh() {
+    val micPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            micTester.start()
+        } else {
+            Toast.makeText(context, "Нужно разрешение микрофона только для теста уровня", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            MicBoostCoordinator.probeHardware(context)
+            appCatalog = MicBoostCoordinator.loadAppCatalog(context, settings.whitelistedPackages)
+        }
+    }
+
+    fun applyEnableState(nextEnabled: Boolean, nextMode: EngineMode = settings.engineMode) {
         scope.launch {
             busy = true
-            val state = withContext(Dispatchers.IO) { MicBoostManager.scanDevice() }
-            scanState = state
-            logText = state.detailLog
+            val updated = MicBoostCoordinator.updateSettings(context) {
+                it.copy(enabled = nextEnabled, engineMode = nextMode)
+            }
+            if (!nextEnabled) {
+                MicBoostService.stop(context)
+                withContext(Dispatchers.IO) {
+                    MicBoostCoordinator.resetAllToStock(context)
+                }
+            } else {
+                if (nextMode == EngineMode.XML_BIND_MOUNT) {
+                    MicBoostService.stop(context)
+                    val (ok, msg) = withContext(Dispatchers.IO) {
+                        MicBoostCoordinator.applyXmlBoost(updated)
+                    }
+                    withContext(Dispatchers.IO) { MicBoostCoordinator.probeHardware(context) }
+                    MicBoostCoordinator.publishRuntime(
+                        MicBoostCoordinator.runtime.value.copy(lastActionLog = msg)
+                    )
+                    if (!ok) {
+                        MicBoostCoordinator.updateSettings(context) { it.copy(enabled = false) }
+                    }
+                } else {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    MicBoostService.start(context)
+                }
+            }
             busy = false
         }
     }
 
-    LaunchedEffect(Unit) { refresh() }
-
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("MicBoost Root", fontWeight = FontWeight.SemiBold) },
-                actions = {
-                    IconButton(onClick = { if (!busy) refresh() }) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Обновить")
-                    }
-                }
+                title = { Text("MicBoost Root", fontWeight = FontWeight.SemiBold) }
             )
+        },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = selectedTab == MainTab.MIC,
+                    onClick = { selectedTab = MainTab.MIC },
+                    icon = { Icon(Icons.Filled.Mic, contentDescription = null) },
+                    label = { Text(MainTab.MIC.title) },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == MainTab.SETTINGS,
+                    onClick = {
+                        voiceEnv = VoiceInputHelper.inspect(context)
+                        selectedTab = MainTab.SETTINGS
+                    },
+                    icon = { Icon(Icons.Filled.Settings, contentDescription = null) },
+                    label = { Text(MainTab.SETTINGS.title) },
+                )
+            }
         }
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            val hasRoot = scanState?.hasRoot == true
-            val isActive = scanState?.mountedFiles?.isNotEmpty() == true
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = when {
-                        !hasRoot && scanState != null -> MaterialTheme.colorScheme.errorContainer
-                        isActive -> MaterialTheme.colorScheme.primaryContainer
-                        else -> MaterialTheme.colorScheme.surfaceVariant
-                    }
+        Box(modifier = Modifier.padding(padding)) {
+            when (selectedTab) {
+                MainTab.MIC -> MicScreen(
+                    settings = settings,
+                    runtime = runtime,
+                    micMetrics = micMetrics,
+                    busy = busy,
+                    onToggleMaster = { checked -> applyEnableState(checked) },
+                    onBoostChange = { db ->
+                        MicBoostCoordinator.updateSettings(context) { it.copy(boostDb = db) }
+                    },
+                    onModeChange = { mode ->
+                        if (settings.enabled) {
+                            applyEnableState(true, mode)
+                        } else {
+                            MicBoostCoordinator.updateSettings(context) { it.copy(engineMode = mode) }
+                        }
+                    },
+                    onApplyXmlNow = { applyEnableState(true, EngineMode.XML_BIND_MOUNT) },
+                    onOpenWhitelist = {
+                        scope.launch {
+                            appCatalog = withContext(Dispatchers.IO) {
+                                MicBoostCoordinator.loadAppCatalog(context, settings.whitelistedPackages)
+                            }
+                            showWhitelist = true
+                        }
+                    },
+                    onResetToStock = {
+                        scope.launch {
+                            busy = true
+                            MicBoostService.stop(context)
+                            withContext(Dispatchers.IO) { MicBoostCoordinator.resetAllToStock(context) }
+                            busy = false
+                        }
+                    },
+                    onToggleMicTest = {
+                        if (micMetrics.running) {
+                            micTester.stop()
+                        } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                            micTester.start()
+                        } else {
+                            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
                 )
-            ) {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Icon(
-                        imageVector = when {
-                            !hasRoot && scanState != null -> Icons.Filled.ErrorOutline
-                            isActive -> Icons.Filled.CheckCircle
-                            else -> Icons.Filled.GraphicEq
-                        },
-                        contentDescription = null,
-                        modifier = Modifier.size(32.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = when {
-                                scanState == null -> "Проверка..."
-                                !hasRoot -> "Нет Root-доступа"
-                                isActive -> "Усиление активно"
-                                else -> "Root OK — усиление выключено"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = when {
-                                scanState == null -> "Ищем mixer_gains / mixer_paths..."
-                                !hasRoot -> "Открой KernelSU Manager -> Суперюзер -> включи MicBoost Root"
-                                isActive -> "Подменено файлов: ${scanState!!.mountedFiles.size} (без модулей)"
-                                else -> "Найдено XML: ${scanState!!.mixerFiles.size} • звонки не затрагиваются"
-                            },
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                }
-            }
 
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Усиление микрофона", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            text = "+$boostDb dB",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    Slider(
-                        value = boostDb.toFloat(),
-                        onValueChange = { boostDb = it.roundToInt() },
-                        valueRange = 0f..24f,
-                        steps = 23,
-                        enabled = !busy
-                    )
-                    Text(
-                        text = "Рекомендуется +8…+14 dB. Выше +18 dB возможен фоновый шум или перегруз.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Все профили записи (кроме звонков)", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "Включи, если ИИ-приложение использует общий профиль микрофона",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                MainTab.SETTINGS -> SettingsScreen(
+                    settings = settings,
+                    runtime = runtime,
+                    probe = probe,
+                    voiceEnv = voiceEnv,
+                    busy = busy,
+                    onUpdateSettings = { transform ->
+                        MicBoostCoordinator.updateSettings(context, transform)
+                    },
+                    onRescanHardware = {
+                        scope.launch {
+                            busy = true
+                            withContext(Dispatchers.IO) { MicBoostCoordinator.probeHardware(context) }
+                            voiceEnv = VoiceInputHelper.inspect(context)
+                            busy = false
                         }
-                        Spacer(Modifier.width(8.dp))
-                        Switch(checked = includeGeneral, onCheckedChange = { includeGeneral = it }, enabled = !busy)
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Автоприменение после перезагрузки", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "Восстанавливает усиление при старте Android без модулей",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                    },
+                    onOpenVoiceInputSettings = {
+                        VoiceInputHelper.openVoiceInputSettings(context)
+                    },
+                    onCopyDiagnostics = {
+                        scope.launch {
+                            val report = withContext(Dispatchers.IO) {
+                                buildDiagnosticsReport(context, settings, runtime, voiceEnv)
+                            }
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("MicBoost Diagnostics", report))
+                            Toast.makeText(context, "Диагностика скопирована в буфер обмена", Toast.LENGTH_SHORT).show()
                         }
-                        Spacer(Modifier.width(8.dp))
-                        Switch(checked = autoBoot, onCheckedChange = { autoBoot = it }, enabled = !busy)
-                    }
-                }
+                    },
+                )
             }
+        }
+    }
 
-            Button(
-                onClick = {
-                    scope.launch {
-                        busy = true
-                        logText = "Применяю усиление +$boostDb dB и перезапускаю аудиосервис..."
-                        val res = withContext(Dispatchers.IO) {
-                            MicBoostManager.applyBoost(context, boostDb, autoBoot, includeGeneral)
-                        }
-                        val state = withContext(Dispatchers.IO) { MicBoostManager.scanDevice() }
-                        scanState = state
-                        logText = res.log
-                        busy = false
-                    }
-                },
-                enabled = !busy && hasRoot && boostDb > 0,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-            ) {
-                if (busy) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(10.dp))
-                    Text("Применяю...")
-                } else {
-                    Text("Применить (+$boostDb dB)", fontWeight = FontWeight.Bold)
+    if (showWhitelist) {
+        WhitelistSheet(
+            entries = appCatalog,
+            onToggleApp = { pkg, checked ->
+                if (pkg in CuratedPackages.DIALER_PACKAGES) return@WhitelistSheet
+                val updated = MicBoostCoordinator.updateSettings(context) { s ->
+                    val nextSet = if (checked) s.whitelistedPackages + pkg else s.whitelistedPackages - pkg
+                    s.copy(whitelistedPackages = nextSet)
                 }
-            }
-
-            OutlinedButton(
-                onClick = {
-                    scope.launch {
-                        busy = true
-                        logText = "Сбрасываю на заводские значения..."
-                        val res = withContext(Dispatchers.IO) { MicBoostManager.resetToStock(context) }
-                        val state = withContext(Dispatchers.IO) { MicBoostManager.scanDevice() }
-                        scanState = state
-                        logText = res.log
-                        busy = false
-                    }
-                },
-                enabled = !busy && hasRoot,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Сбросить на заводские")
-            }
-
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Журнал", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        text = logText,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace
-                    )
+                appCatalog = appCatalog.map { entry ->
+                    if (entry.packageName == pkg) entry.copy(selected = checked) else entry
                 }
+                if (updated.whitelistedPackages != settings.whitelistedPackages) {
+                    // Reload sorting subtly omitted during active toggling to keep list stable
+                }
+            },
+            onAddCustomPackage = { pkg ->
+                val updated = MicBoostCoordinator.updateSettings(context) { s ->
+                    s.copy(whitelistedPackages = s.whitelistedPackages + pkg)
+                }
+                appCatalog = MicBoostCoordinator.loadAppCatalog(context, updated.whitelistedPackages)
+            },
+            onDismiss = { showWhitelist = false },
+        )
+    }
+}
+
+private fun buildDiagnosticsReport(
+    context: Context,
+    settings: com.egor.micboost.model.MicBoostSettings,
+    runtime: com.egor.micboost.model.BoostRuntimeStatus,
+    voiceEnv: com.egor.micboost.core.VoiceInputEnvironment,
+): String {
+    val probe = MicBoostCoordinator.probeHardware(context)
+    val allCards = AlsaBridge.probe(context, includeAll = true)
+    return buildString {
+        appendLine("=== MicBoost Root Diagnostics ===")
+        appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
+        appendLine("Mode: ${settings.engineMode.id}, enabled=${settings.enabled}, boost=+${settings.boostDb}dB, perApp=${settings.perAppOnly}, callSafety=${settings.callSafetyEnabled}")
+        appendLine("Whitelist (${settings.whitelistedPackages.size}): ${settings.whitelistedPackages.joinToString()}")
+        appendLine("IME: ${voiceEnv.defaultIme}, VoiceRecognizer: ${voiceEnv.voiceRecognizer}")
+        appendLine("--- Probe Summary ---")
+        appendLine(probe.summaryLog)
+        appendLine("--- Last Runtime Log ---")
+        appendLine(runtime.lastActionLog)
+        appendLine("--- All Writable Integer ALSA Controls ---")
+        allCards.forEach { card ->
+            appendLine("Card ${card.card} (${card.id} / ${card.name}):")
+            card.controls.take(120).forEach { ctl ->
+                appendLine("  [${ctl.numid}] ${ctl.name}: val=${ctl.values} min=${ctl.min} max=${ctl.max} tlv=${ctl.hasTlv} stepDbX100=${ctl.stepDbX100} cand=${ctl.candidate}")
             }
         }
     }
