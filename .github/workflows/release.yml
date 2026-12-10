@@ -1,0 +1,81 @@
+name: Build & Release MicBoost Root APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Install Android 34 platform & build-tools
+        run: sdkmanager --install "platforms;android-34" "build-tools;34.0.0" > /dev/null
+
+      - name: Set up Gradle 8.5
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.5"
+
+      - name: Generate release keystore
+        id: ks
+        run: |
+          set -euo pipefail
+          KS_PATH="${RUNNER_TEMP}/micboost.jks"
+          keytool -genkeypair -v \
+            -keystore "$KS_PATH" \
+            -storetype PKCS12 \
+            -storepass "micboost-root-2026" \
+            -keypass "micboost-root-2026" \
+            -alias "micboost" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=MicBoost Root, O=Egor09390, C=RU"
+          echo "ks_path=$KS_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed Release APK
+        env:
+          RELEASE_STORE_FILE: ${{ steps.ks.outputs.ks_path }}
+          RELEASE_STORE_PASSWORD: "micboost-root-2026"
+          RELEASE_KEY_ALIAS: "micboost"
+          RELEASE_KEY_PASSWORD: "micboost-root-2026"
+        run: gradle :app:assembleRelease
+
+      - name: Prepare APK
+        run: |
+          mkdir -p release_out
+          cp app/build/outputs/apk/release/app-release.apk release_out/MicBoost-Root-v1.0.apk
+          ls -lh release_out/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v1.0.0
+          name: "MicBoost Root v1.0 (только APK, без модулей)"
+          body: |
+            Standalone root-приложение для усиления микрофона диктовки/ИИ на Samsung (и других Android) **без Magisk/KernelSU модулей**.
+
+            - Работает напрямую через `su` (`nsenter -t 1 -m -- mount --bind` на `mixer_gains.xml` / `mixer_paths*.xml` + перезапуск аудиосервиса).
+            - Не затрагивает телефонные звонки (`call`, `incall`, `voip`, `bt-sco`, `headset`).
+            - Мгновенный сброс на заводские значения одной кнопкой.
+            - Автоприменение после перезагрузки.
+          files: release_out/MicBoost-Root-v1.0.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
