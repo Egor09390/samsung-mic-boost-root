@@ -1,0 +1,59 @@
+name: Build Standalone APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Set up Gradle 8.5
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.5"
+
+      - name: Build APK
+        run: gradle assembleRelease
+
+      - name: Rename APK
+        run: |
+          mkdir -p release_out
+          cp app/build/outputs/apk/release/app-release.apk release_out/echidna-mic-standalone.apk
+          ls -lh release_out/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v2.0.0-standalone
+          name: "Echidna Mic Standalone APK (Без модулей)"
+          body: |
+            Единый **APK с GUI** — работает напрямую через **Root (KernelSU / Magisk)**, **без установки модулей** и без перезагрузки телефона.
+
+            **Как пользоваться:**
+            1. Скачайте и установите `echidna-mic-standalone.apk`.
+            2. Откройте приложение и выдайте ему права **Root** в KernelSU Manager.
+            3. Выберите нужный уровень усиления (`+2…+24 дБ`) и нажмите **«Применить усиление»** (профиль *«Только диктовка и ИИ»* не затрагивает телефонные звонки).
+          files: |
+            release_out/echidna-mic-standalone.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

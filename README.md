@@ -1,2 +1,3 @@
-# samsung-mic-boost-root
-Root Android app (APK + GUI, no Magisk/KSU modules) to boost microphone gain for AI dictation/voice recognition on Samsung One UI without affecting phone calls.
+# Echidna Mic Standalone (Root APK — Без модулей)
+
+Единое Android-приложение с графическим интерфейсом для усиления микрофона при диктовке и работе с ИИ через Root (**KernelSU** / **Magisk**), **без установки модулей** и без перезагрузки устройства.
